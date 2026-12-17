@@ -6,8 +6,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
@@ -47,6 +49,11 @@ func launchChrome(abort context.Context, headed bool) (*instance, error) {
 		// (no setuid helper, user namespaces blocked by the default seccomp
 		// profile), so without this flag it crashes on startup
 		opts = append(opts, chromedp.NoSandbox)
+	}
+	if profileDir := browserProfileDir(); profileDir != "" {
+		if err := prepareProfileDir(profileDir); err == nil {
+			opts = append(opts, chromedp.UserDataDir(profileDir))
+		}
 	}
 
 	allocCtx, allocCancelWait := chromedp.NewExecAllocator(context.Background(), opts...)
@@ -206,6 +213,41 @@ func unheadBrands(brands []*emulation.UserAgentBrandVersion) {
 			b.Brand = "Google Chrome"
 		}
 	}
+}
+
+// browserProfileDir returns the persistent Chromium profile directory, or ""
+// for an ephemeral temp profile. MANGA_DOWNLOADER_BROWSER_PROFILE overrides it
+// ("none" or "0" disables persistence). Under `go test` it defaults to "" so
+// tests stay isolated.
+func browserProfileDir() string {
+	if v := strings.TrimSpace(os.Getenv("MANGA_DOWNLOADER_BROWSER_PROFILE")); v != "" {
+		if strings.EqualFold(v, "none") || v == "0" {
+			return ""
+		}
+		return v
+	}
+	if testing.Testing() {
+		return ""
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil || dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "manga-downloader", "browser-profile")
+}
+
+// prepareProfileDir ensures the profile directory exists and clears stale
+// Chromium singleton locks left behind after a container restart or crash.
+func prepareProfileDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if inContainer() {
+		for _, lockFile := range []string{"SingletonLock", "SingletonSocket", "SingletonCookie"} {
+			_ = os.Remove(filepath.Join(dir, lockFile))
+		}
+	}
+	return nil
 }
 
 // inContainer reports whether we're running inside a container (docker sets

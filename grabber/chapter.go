@@ -82,6 +82,9 @@ type Page struct {
 	// before they're packed (e.g. undoing a site's client-side image
 	// scrambling). Errors are retried the same as a failed download.
 	Transform func([]byte) ([]byte, error)
+	// Data, if non-empty, holds already-captured page image bytes (for example
+	// extracted directly from a browser <canvas>), bypassing HTTP download.
+	Data []byte
 }
 
 // GetNumber returns the chapter number

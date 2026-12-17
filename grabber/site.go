@@ -229,6 +229,7 @@ func registeredSites(g *Grabber, plainHTML *PlainHTML) []Site {
 		// selectors from shadowing a page that happens to share markup
 		// (e.g. mangahere's #chapterlist wrapper vs the themesia theme's).
 		NewPlainHTMLBrowser(g),
+		NewAedex(g),
 		NewBaozimh(g),
 		NewZaimanhua(g),
 		NewWeebCentral(g),

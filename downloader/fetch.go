@@ -78,16 +78,36 @@ func FetchChapter(ctx context.Context, site grabber.Site, chapter *grabber.Chapt
 		go func(page grabber.Page, idx int) {
 			defer wg.Done()
 
-			referer := site.BaseUrl()
-			if page.NoReferer {
-				referer = ""
+			var (
+				file *File
+				err  error
+			)
+			if len(page.Data) > 0 {
+				data := page.Data
+				if page.Transform != nil {
+					data, err = page.Transform(data)
+				}
+				if err == nil {
+					err = checkPage(data)
+				}
+				if err == nil {
+					file = &File{
+						Data: data,
+						Page: uint(page.Number),
+					}
+				}
+			} else {
+				referer := site.BaseUrl()
+				if page.NoReferer {
+					referer = ""
+				}
+				file, err = fetchFile(stop, wait, http.RequestParams{
+					URL:     page.URL,
+					Referer: referer,
+					Headers: page.Headers,
+					Accept:  http.ImageAccept,
+				}, uint(page.Number), site.GetRetries(), page.Transform, pace)
 			}
-			file, err := fetchFile(stop, wait, http.RequestParams{
-				URL:     page.URL,
-				Referer: referer,
-				Headers: page.Headers,
-				Accept:  http.ImageAccept,
-			}, uint(page.Number), site.GetRetries(), page.Transform, pace)
 
 			if err != nil {
 				select {
