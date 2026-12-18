@@ -143,6 +143,12 @@ type CanvasCaptureOptions struct {
 	// Retries is how many extra rescue passes to run on missing canvases before
 	// failing the chapter. Defaults to 2.
 	Retries int
+	// ReloadAfter, if > 0, automatically reloads pageURL when Phase 1 stays
+	// stuck without canvases (e.g. a stalled countdown/WebSocket) while not
+	// waiting on login or a Cloudflare challenge.
+	ReloadAfter time.Duration
+	// MaxReloads caps automatic Phase 1 reloads when ReloadAfter > 0. Defaults to 3.
+	MaxReloads int
 	// ScrollPause is the delay between viewport scroll steps. Defaults to 450ms.
 	ScrollPause time.Duration
 	// StallTimeout is how long to wait per page before moving on / retrying.
@@ -171,6 +177,9 @@ func CaptureCanvases(pageURL string, opts CanvasCaptureOptions, timeout time.Dur
 	}
 	if opts.Retries <= 0 {
 		opts.Retries = 2
+	}
+	if opts.ReloadAfter > 0 && opts.MaxReloads <= 0 {
+		opts.MaxReloads = 3
 	}
 	if opts.JPEGQuality <= 0 || opts.JPEGQuality > 1 {
 		opts.JPEGQuality = 0.92
@@ -218,12 +227,15 @@ func captureCanvasesAttempt(ctx context.Context, h hooks, pageURL string, opts C
 	// Phase 1: wait for the reader canvases (allowing login + countdown redirect).
 	loginNotified := false
 	waitingLogin := false
+	navigatedAt := time.Now()
+	reloads := 0
 	countJS := fmt.Sprintf(`document.querySelectorAll(%q).length`, opts.CanvasSelector)
 	fallbackCountJS := ""
 	if opts.FallbackImgSelector != "" {
 		fallbackCountJS = fmt.Sprintf(`document.querySelectorAll(%q).length`, opts.FallbackImgSelector)
 	}
 	usingFallback := false
+	const cfActiveJS = `(() => /just a moment|attention required|verify you are human/i.test(document.title) || !!document.querySelector('#challenge-stage, #challenge-form'))()`
 
 	for {
 		if opts.LoginCheckJS != "" {
@@ -257,6 +269,8 @@ func captureCanvasesAttempt(ctx context.Context, h hooks, pageURL string, opts C
 				if navErr := chromedp.Do(ctx, chromedp.Navigate(targetURL)); navErr != nil {
 					return nil, navErr
 				}
+				navigatedAt = time.Now()
+				reloads = 0
 				select {
 				case <-ctx.Done():
 					return nil, ctx.Err()
@@ -279,6 +293,25 @@ func captureCanvasesAttempt(ctx context.Context, h hooks, pageURL string, opts C
 		}
 		if opts.ActionJS != "" {
 			_, _ = chromedp.Run(ctx, chromedp.Evaluate[chromedp.Void](opts.ActionJS))
+		}
+
+		if opts.ReloadAfter > 0 && reloads < opts.MaxReloads && time.Since(navigatedAt) >= opts.ReloadAfter {
+			onCF, _ := chromedp.Run(ctx, chromedp.Evaluate[bool](cfActiveJS))
+			if !onCF {
+				reloads++
+				notice.Warn("Reader/countdown stalled on %s; reloading (%d/%d)...", hostOf(pageURL), reloads, opts.MaxReloads)
+				if navErr := chromedp.Do(ctx, chromedp.Navigate(pageURL)); navErr != nil {
+					return nil, navErr
+				}
+				navigatedAt = time.Now()
+				h.rearm(visibleTimeout)
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(1 * time.Second):
+				}
+				continue
+			}
 		}
 
 		select {

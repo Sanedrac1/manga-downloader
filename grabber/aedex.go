@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/elboletaire/manga-downloader/browser"
@@ -28,9 +29,14 @@ import (
 //     subsequent runs, completely immune to cipher/trailer changes.
 type Aedex struct {
 	*Grabber
-	series   *aedexSeriesData
-	chapters Filterables
+	series    *aedexSeriesData
+	chapters  Filterables
+	lastFetch time.Time
 }
+
+// aedexChapterCooldown is a short breathing pause between consecutive chapter
+// opens so aedexnox.com's WebSocket countdown / rate-limiter doesn't stall.
+const aedexChapterCooldown = 2500 * time.Millisecond
 
 func init() {
 	browser.RequireVisible("aedexnox.com")
@@ -119,19 +125,33 @@ const aedexChapterLoginCheckJS = `(() => {
 	return false;
 })()`
 
-// aedexActionJS clicks a free-reader button if aedexnox.com shows a mode picker
-// instead of automatically entering ?modo=gratis.
+// aedexActionJS clicks a free-reader button if aedexnox.com shows a mode picker,
+// or a retry/reload button if the countdown/reader shows an error state.
 const aedexActionJS = `(() => {
 	const host = (window.location.hostname || '').toLowerCase();
 	if (!host.includes('aedexnox.com')) return;
-	if (window.__mdAedexFreeClicked) return;
+	const now = Date.now();
 	const btns = Array.from(document.querySelectorAll('button, a'));
-	for (const b of btns) {
-		const txt = (b.innerText || b.textContent || '').trim();
-		if (/^(leer\s+gratis|modo\s+gratis|continuar\s+gratis|ver\s+gratis)$/i.test(txt)) {
-			window.__mdAedexFreeClicked = true;
-			b.click();
-			return;
+	if (!window.__mdAedexFreeClicked) {
+		for (const b of btns) {
+			if (b.disabled || b.offsetParent === null) continue;
+			const txt = (b.innerText || b.textContent || '').trim();
+			if (/^(leer\s+gratis|modo\s+gratis|continuar\s+gratis|ver\s+gratis)$/i.test(txt)) {
+				window.__mdAedexFreeClicked = true;
+				b.click();
+				return;
+			}
+		}
+	}
+	if (!window.__mdAedexRetryAt || now - window.__mdAedexRetryAt >= 5000) {
+		for (const b of btns) {
+			if (b.disabled || b.offsetParent === null) continue;
+			const txt = (b.innerText || b.textContent || '').trim();
+			if (/^(reintentar|intentar\s+de\s+nuevo|recargar)$/i.test(txt)) {
+				window.__mdAedexRetryAt = now;
+				b.click();
+				return;
+			}
 		}
 	}
 })()`
@@ -320,6 +340,13 @@ func (a *Aedex) LinkedID() string {
 // site's own reader descramble every page onto <canvas>, and captures them as
 // JPEG bytes ready for packing.
 func (a *Aedex) FetchChapter(f Filterable) (*Chapter, error) {
+	if !a.lastFetch.IsZero() {
+		if wait := aedexChapterCooldown - time.Since(a.lastFetch); wait > 0 {
+			time.Sleep(wait)
+		}
+	}
+	defer func() { a.lastFetch = time.Now() }()
+
 	ac := f.(*AedexChapter)
 	rawPages, err := browser.CaptureCanvases(ac.URL, browser.CanvasCaptureOptions{
 		CanvasSelector:      "canvas.manga-page-canvas, canvas[data-page]",
@@ -329,6 +356,8 @@ func (a *Aedex) FetchChapter(f Filterable) (*Chapter, error) {
 		ActionJS:            aedexActionJS,
 		ExpectedCountJS:     `(window.readerContext && Array.isArray(window.readerContext.pages)) ? window.readerContext.pages.length : 0`,
 		Retries:             2,
+		ReloadAfter:         20 * time.Second,
+		MaxReloads:          3,
 		JPEGQuality:         0.92,
 	}, 0)
 	if err != nil {
