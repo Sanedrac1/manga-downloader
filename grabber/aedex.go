@@ -327,6 +327,8 @@ func (a *Aedex) FetchChapter(f Filterable) (*Chapter, error) {
 		LoginCheckJS:        aedexChapterLoginCheckJS,
 		AfterLoginURL:       ac.URL,
 		ActionJS:            aedexActionJS,
+		ExpectedCountJS:     `(window.readerContext && Array.isArray(window.readerContext.pages)) ? window.readerContext.pages.length : 0`,
+		Retries:             2,
 		JPEGQuality:         0.92,
 	}, 0)
 	if err != nil {

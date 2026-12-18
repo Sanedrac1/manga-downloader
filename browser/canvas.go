@@ -135,10 +135,18 @@ type CanvasCaptureOptions struct {
 	// ActionJS, if non-empty, runs on each poll tick while waiting for the
 	// reader to appear (e.g. clicking a "free reader" button).
 	ActionJS string
+	// ExpectedCountJS, if non-empty, evaluates to the expected total number of
+	// pages reported by the reader (e.g. window.readerContext.pages.length).
+	// When it returns > 0 and fewer canvases exist in the DOM, capture fails
+	// instead of silently producing a truncated chapter.
+	ExpectedCountJS string
+	// Retries is how many extra rescue passes to run on missing canvases before
+	// failing the chapter. Defaults to 2.
+	Retries int
 	// ScrollPause is the delay between viewport scroll steps. Defaults to 450ms.
 	ScrollPause time.Duration
-	// StallTimeout is how long to wait at the bottom without new rendered
-	// canvases before finishing. Defaults to 15s.
+	// StallTimeout is how long to wait per page before moving on / retrying.
+	// Defaults to 15s.
 	StallTimeout time.Duration
 	// JPEGQuality controls canvas.toDataURL("image/jpeg", q). Defaults to 0.92.
 	JPEGQuality float64
@@ -160,6 +168,9 @@ func CaptureCanvases(pageURL string, opts CanvasCaptureOptions, timeout time.Dur
 	}
 	if opts.StallTimeout <= 0 {
 		opts.StallTimeout = 15 * time.Second
+	}
+	if opts.Retries <= 0 {
+		opts.Retries = 2
 	}
 	if opts.JPEGQuality <= 0 || opts.JPEGQuality > 1 {
 		opts.JPEGQuality = 0.92
@@ -310,36 +321,55 @@ func captureCanvasesAttempt(ctx context.Context, h hooks, pageURL string, opts C
 	if len(ordered) == 0 {
 		return nil, errors.New("no canvases found in reader")
 	}
+	if opts.ExpectedCountJS != "" {
+		if expected, err := chromedp.Run(ctx, chromedp.Evaluate[int](opts.ExpectedCountJS)); err == nil && expected > 0 && len(ordered) < expected {
+			return nil, fmt.Errorf("reader mounted only %d of %d expected pages on %s", len(ordered), expected, hostOf(pageURL))
+		}
+	}
 
-	drawnIdxsJS := fmt.Sprintf(`(() => {
+	// drawnStateJS inspects every matching canvas across a 3x3 sample grid and
+	// splits ready canvases into:
+	//   - varied: non-transparent AND at least two distinct RGB values (real artwork)
+	//   - uniform: non-transparent solid fill (loading backdrop, or a genuine solid panel)
+	drawnStateJS := fmt.Sprintf(`(() => {
 		const els = Array.from(document.querySelectorAll(%q));
 		const nativeGetCtx = (window.__mdCanvas && window.__mdCanvas.getContext) || HTMLCanvasElement.prototype.getContext;
 		const nativeGetImg = (window.__mdCanvas && window.__mdCanvas.getImageData) || CanvasRenderingContext2D.prototype.getImageData;
-		const isDrawn = (c) => {
-			if (!c || c.width < 40 || c.height < 40) return false;
+		const xs = [0.2, 0.5, 0.8];
+		const ys = [0.15, 0.5, 0.85];
+		const varied = [];
+		const uniform = [];
+		els.forEach((c, i) => {
+			if (!c || c.width < 40 || c.height < 40) return;
 			try {
 				const ctx2d = nativeGetCtx.call(c, '2d', { willReadFrequently: true });
-				if (!ctx2d) return false;
-				const pts = [
-					[Math.floor(c.width * 0.25), Math.floor(c.height * 0.25)],
-					[Math.floor(c.width * 0.5),  Math.floor(c.height * 0.5)],
-					[Math.floor(c.width * 0.75), Math.floor(c.height * 0.75)],
-					[Math.floor(c.width * 0.5),  Math.floor(c.height * 0.15)],
-					[Math.floor(c.width * 0.5),  Math.floor(c.height * 0.85)],
-				];
-				for (const [x, y] of pts) {
-					const px = nativeGetImg.call(ctx2d, x, y, 1, 1).data;
-					if (px[3] > 0) return true;
+				if (!ctx2d) return;
+				let hasAlpha = false;
+				let firstR = -1, firstG = -1, firstB = -1;
+				let hasVariance = false;
+				for (const xf of xs) {
+					for (const yf of ys) {
+						const px = nativeGetImg.call(ctx2d, Math.floor(c.width * xf), Math.floor(c.height * yf), 1, 1).data;
+						if (px[3] > 0) {
+							if (!hasAlpha) {
+								hasAlpha = true;
+								firstR = px[0]; firstG = px[1]; firstB = px[2];
+							} else if (px[0] !== firstR || px[1] !== firstG || px[2] !== firstB) {
+								hasVariance = true;
+							}
+						}
+					}
 				}
-			} catch (e) { return false; }
-			return false;
-		};
-		const ready = [];
-		els.forEach((c, i) => { if (isDrawn(c)) ready.push(i); });
-		return JSON.stringify(ready);
+				if (hasVariance) varied.push(i);
+				else if (hasAlpha) uniform.push(i);
+			} catch (e) {}
+		});
+		return JSON.stringify({ varied, uniform });
 	})()`, opts.CanvasSelector)
 
 	captured := make(map[int][]byte, len(ordered))
+	uniformSince := make(map[int]time.Time)
+	const uniformGrace = 2500 * time.Millisecond
 
 	extractOne := func(idx int) error {
 		extractJS := fmt.Sprintf(`(() => {
@@ -360,24 +390,47 @@ func captureCanvasesAttempt(ctx context.Context, h hooks, pageURL string, opts C
 			return fmt.Errorf("decoding canvas %d: %w", idx, err)
 		}
 		captured[idx] = b
+		delete(uniformSince, idx)
 		return nil
 	}
 
-	harvestReady := func() error {
-		raw, err := chromedp.Run(ctx, chromedp.Evaluate[string](drawnIdxsJS))
+	harvestReady := func(targetIdx int) error {
+		raw, err := chromedp.Run(ctx, chromedp.Evaluate[string](drawnStateJS))
 		if err != nil {
 			return err
 		}
-		var ready []int
-		if err := json.Unmarshal([]byte(raw), &ready); err != nil {
+		var st struct {
+			Varied  []int `json:"varied"`
+			Uniform []int `json:"uniform"`
+		}
+		if err := json.Unmarshal([]byte(raw), &st); err != nil {
 			return err
 		}
-		for _, rIdx := range ready {
+		for _, rIdx := range st.Varied {
 			if _, ok := captured[rIdx]; ok {
 				continue
 			}
 			if err := extractOne(rIdx); err != nil {
 				return err
+			}
+		}
+		// Only accept a uniform-color canvas for the active target after it stays
+		// solid for uniformGrace (protects against grabbing a pre-draw loading fill,
+		// while still allowing genuinely solid black/white transition pages).
+		now := time.Now()
+		for _, uIdx := range st.Uniform {
+			if _, ok := captured[uIdx]; ok || uIdx != targetIdx {
+				continue
+			}
+			firstSeen, tracked := uniformSince[uIdx]
+			if !tracked {
+				uniformSince[uIdx] = now
+				continue
+			}
+			if now.Sub(firstSeen) >= uniformGrace {
+				if err := extractOne(uIdx); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -388,49 +441,109 @@ func captureCanvasesAttempt(ctx context.Context, h hooks, pageURL string, opts C
 		perPageWait = 15 * time.Second
 	}
 
-	for _, idx := range ordered {
-		if _, ok := captured[idx]; ok {
-			continue
-		}
+	captureTarget := func(idx int, nudge bool) error {
 		h.rearm(afterRenderTimeout)
+		if nudge {
+			// Scroll slightly away first to force IntersectionObserver to re-fire.
+			_ = chromedp.Do(ctx, chromedp.Evaluate[chromedp.Void](`window.scrollBy({ top: -400, behavior: 'instant' })`))
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
 		scrollTargetJS := fmt.Sprintf(`(() => {
 			const c = document.querySelectorAll(%q)[%d];
 			if (c) c.scrollIntoView({ block: 'center', behavior: 'instant' });
 		})()`, opts.CanvasSelector, idx)
 		if err := chromedp.Do(ctx, chromedp.Evaluate[chromedp.Void](scrollTargetJS)); err != nil {
-			return nil, err
+			return err
 		}
 
+		delete(uniformSince, idx)
 		deadline := time.Now().Add(perPageWait)
 		for time.Now().Before(deadline) {
-			if err := harvestReady(); err != nil {
-				return nil, err
+			if err := harvestReady(idx); err != nil {
+				return err
 			}
 			if _, ok := captured[idx]; ok {
-				break
+				return nil
 			}
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return ctx.Err()
 			case <-time.After(250 * time.Millisecond):
+			}
+		}
+		return nil
+	}
+
+	for _, idx := range ordered {
+		if _, ok := captured[idx]; ok {
+			continue
+		}
+		if err := captureTarget(idx, false); err != nil {
+			return nil, err
+		}
+	}
+
+	// Focused retry passes for any canvases that missed the first sweep.
+	for attempt := 1; attempt <= opts.Retries; attempt++ {
+		missing := missingCanvasIndices(ordered, captured)
+		if len(missing) == 0 {
+			break
+		}
+		notice.Warn("Retrying %d missing page(s) on %s (attempt %d/%d)...", len(missing), hostOf(pageURL), attempt, opts.Retries)
+		for _, idx := range missing {
+			if _, ok := captured[idx]; ok {
+				continue
+			}
+			if err := captureTarget(idx, true); err != nil {
+				return nil, err
 			}
 		}
 	}
 
-	pages := make([][]byte, 0, len(ordered))
-	for _, idx := range ordered {
-		if b, ok := captured[idx]; ok {
-			pages = append(pages, b)
-		}
-	}
-	if len(pages) == 0 {
-		return nil, errors.New("all canvases were empty")
-	}
-	if len(pages) < len(ordered) {
-		notice.Warn("Captured %d of %d canvases from %s", len(pages), len(ordered), hostOf(pageURL))
+	pages, err := assembleCapturedCanvases(ordered, captured, hostOf(pageURL))
+	if err != nil {
+		return nil, err
 	}
 
 	_ = chromedp.Do(ctx, chromedp.Func(harvestSession))
+	return pages, nil
+}
+
+// missingCanvasIndices returns the DOM indices from ordered not yet in captured.
+func missingCanvasIndices(ordered []int, captured map[int][]byte) []int {
+	var missing []int
+	for _, idx := range ordered {
+		if _, ok := captured[idx]; !ok {
+			missing = append(missing, idx)
+		}
+	}
+	return missing
+}
+
+// assembleCapturedCanvases enforces the all-or-nothing rule: every expected
+// canvas must have been captured, otherwise an error naming the missing 1-based
+// page positions is returned so no truncated CBZ is ever written.
+func assembleCapturedCanvases(ordered []int, captured map[int][]byte, host string) ([][]byte, error) {
+	if len(ordered) == 0 {
+		return nil, errors.New("no canvases found in reader")
+	}
+	pages := make([][]byte, 0, len(ordered))
+	var missingPages []int
+	for pos, idx := range ordered {
+		b, ok := captured[idx]
+		if !ok || len(b) == 0 {
+			missingPages = append(missingPages, pos+1)
+			continue
+		}
+		pages = append(pages, b)
+	}
+	if len(missingPages) > 0 {
+		return nil, fmt.Errorf("only %d of %d pages rendered in reader on %s (missing pages: %v)", len(pages), len(ordered), host, missingPages)
+	}
 	return pages, nil
 }
 
@@ -476,8 +589,11 @@ func captureImagesViaCanvas(ctx context.Context, h hooks, opts CanvasCaptureOpti
 			return c.toDataURL("image/jpeg", %g);
 		})()`, opts.FallbackImgSelector, idx, opts.JPEGQuality)
 		dataURL, err := chromedp.Run(ctx, chromedp.Evaluate[string](extractJS))
-		if err != nil || dataURL == "" {
-			continue
+		if err != nil {
+			return nil, fmt.Errorf("capturing fallback image %d: %w", idx+1, err)
+		}
+		if dataURL == "" {
+			return nil, fmt.Errorf("fallback reader image %d of %d did not finish loading", idx+1, n)
 		}
 		b, err := decodeDataURL(dataURL)
 		if err != nil {
